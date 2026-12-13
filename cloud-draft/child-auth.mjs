@@ -18,44 +18,26 @@ function randomSyntheticEmail() {
   const random=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');
   return `child-${random}@daily-quest.invalid`;
 }
-async function provisionChild({db,secondaryAuth,sdk,authSdk,child,nickname,password}) {
-  if(!['I','R'].includes(child))throw Error('INVALID_CHILD');
-  if(typeof password!=='string'||password.length<8)throw Error('WEAK_PASSWORD');
-  const hash=await loginHash(nickname);
-  const alias=sdk.doc(db,'families','home','aliases',child);
-  const other=sdk.doc(db,'families','home','aliases',child==='I'?'R':'I');
-  const email=randomSyntheticEmail();
-  const cred=await authSdk.createUserWithEmailAndPassword(secondaryAuth,email,password);
-  try {
-    await sdk.runTransaction(db,async tx=>{
-      const [existing,otherSnap]=await Promise.all([tx.get(alias),tx.get(other)]);
-      if(otherSnap.exists()&&otherSnap.data().loginHash===hash)throw Error('NAME_IN_USE');
-      tx.set(alias,{uid:cred.user.uid,email,loginHash:hash});
-      tx.set(sdk.doc(db,'families','home','members',cred.user.uid),{childId:child});
-      tx.set(sdk.doc(db,'families','home','profiles',child),{nickname:nickname.normalize('NFKC').trim()});
-      if(existing.exists()&&existing.data().uid!==cred.user.uid)tx.delete(sdk.doc(db,'families','home','members',existing.data().uid));
-    });
-  } catch(error) {
-    try { await authSdk.deleteUser(cred.user); } catch { /* report original failure */ }
-    throw error;
-  } finally { await authSdk.signOut(secondaryAuth); }
-  return {uid:cred.user.uid};
+async function childEmail(child,password) {
+ if(!['I','R'].includes(child)||typeof password!=='string'||password.length<8)throw Error('INVALID_LOGIN');
+ const key=await crypto.subtle.importKey('raw',utf8.encode(password),'PBKDF2',false,['deriveBits']);
+ const bytes=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:utf8.encode('daily-quest-e26d4:'+child),iterations:120000},key,256));
+ return `child-${Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('').slice(0,56)}@daily-quest.invalid`;
 }
-async function signInChild({db,auth,sdk,authSdk,nickname,password}) {
-  const hash=await loginHash(nickname);
-  const aliases=await Promise.all(['I','R'].map(child=>sdk.getDoc(sdk.doc(db,'families','home','aliases',child))));
-  const matches=aliases.filter(x=>x.exists()&&x.data().loginHash===hash);
-  if(matches.length!==1)throw Error('INVALID_LOGIN');
-  const account=matches[0].data();
-  const result=await authSdk.signInWithEmailAndPassword(auth,account.email,password);
-  if(result.user.uid!==account.uid){await authSdk.signOut(auth);throw Error('INVALID_LOGIN');}
-  const membership=await sdk.getDoc(sdk.doc(db,'families','home','members',result.user.uid));
-  if(!membership.exists()){await authSdk.signOut(auth);throw Error('ACCESS_REVOKED');}
-  return {child:membership.data().childId,uid:result.user.uid};
+async function provisionChild({db,secondaryAuth,sdk,authSdk,child,nickname,password}) {
+ const email=await childEmail(child,password); canonicalName(nickname);
+ const alias=sdk.doc(db,'families','home','aliases',child);
+ const cred=await authSdk.createUserWithEmailAndPassword(secondaryAuth,email,password);
+ try{await sdk.runTransaction(db,async tx=>{const existing=await tx.get(alias);tx.set(alias,{uid:cred.user.uid,email});tx.set(sdk.doc(db,'families','home','members',cred.user.uid),{childId:child});tx.set(sdk.doc(db,'families','home','profiles',child),{nickname:nickname.normalize('NFKC').trim()});if(existing.exists()&&existing.data().uid!==cred.user.uid)tx.delete(sdk.doc(db,'families','home','members',existing.data().uid));})}catch(error){try{await authSdk.deleteUser(cred.user)}catch{}throw error}finally{await authSdk.signOut(secondaryAuth)}return {uid:cred.user.uid};
+}
+async function signInChild({db,auth,sdk,authSdk,child,password}) {
+ const email=await childEmail(child,password);const result=await authSdk.signInWithEmailAndPassword(auth,email,password);
+ const membership=await sdk.getDoc(sdk.doc(db,'families','home','members',result.user.uid));
+ if(!membership.exists()||membership.data().childId!==child){await authSdk.signOut(auth);throw Error('ACCESS_REVOKED')}
+ return {child,uid:result.user.uid};
 }
 async function renameChild({db,auth,sdk,child,nickname}) {
- if(!['I','R'].includes(child)||!auth.currentUser)throw Error('INVALID_CHILD');
- const hash=await loginHash(nickname),current=sdk.doc(db,'families','home','aliases',child),other=sdk.doc(db,'families','home','aliases',child==='I'?'R':'I');
- await sdk.runTransaction(db,async tx=>{let [own,otherSnap]=await Promise.all([tx.get(current),tx.get(other)]);if(!own.exists()||own.data().uid!==auth.currentUser.uid)throw Error('ACCESS_REVOKED');if(otherSnap.exists()&&otherSnap.data().loginHash===hash)throw Error('NAME_IN_USE');tx.update(current,{loginHash:hash});tx.set(sdk.doc(db,'families','home','profiles',child),{nickname:nickname.normalize('NFKC').trim()})});
+ if(!['I','R'].includes(child)||!auth.currentUser)throw Error('INVALID_CHILD');canonicalName(nickname);
+ await sdk.setDoc(sdk.doc(db,'families','home','profiles',child),{nickname:nickname.normalize('NFKC').trim()});
 }
-export {canonicalName,loginHash,randomSyntheticEmail,provisionChild,signInChild,renameChild};
+export {canonicalName,loginHash,randomSyntheticEmail,childEmail,provisionChild,signInChild,renameChild};
